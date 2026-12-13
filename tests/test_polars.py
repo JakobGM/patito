@@ -1,5 +1,6 @@
 """Tests related to polars functionality."""
 
+import io
 import re
 from datetime import date, datetime
 from io import StringIO
@@ -729,3 +730,58 @@ def test_cast_struct_strict() -> None:
         assert strict_casted.schema["item"] == pl.Struct(
             {"x": pl.Int64, "y": pl.String}
         )
+
+    # Outer null struct should stay null, not become {"x": None, "y": None}
+    null_df = Outer.DataFrame({"item": [{"x": 1}, None]})
+    casted_null = null_df.cast(strict=False)
+    assert casted_null.to_dicts() == [{"item": {"x": 1, "y": None}}, {"item": None}]
+
+    # Invalid inner leaf values must still raise under cast(strict=False)
+    bad_val_df = Outer.DataFrame({"item": [{"x": "not-an-int"}]})
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        bad_val_df.cast(strict=False)
+
+
+def test_read_csv_headerless_partial_schema_overrides() -> None:
+    """Partial schema_overrides dicts on headerless CSVs should target the named column."""
+
+    class Foo(pt.Model):
+        a: str
+        b: float
+
+    df = Foo.DataFrame.read_csv(
+        StringIO("1,2"),
+        has_header=False,
+        schema_overrides={"b": pl.Float64},
+    )
+    assert df.schema == {"a": pl.Int64, "b": pl.Float64}
+
+
+def test_read_csv_alias_generator_source_kwarg_and_non_seekable_stream() -> None:
+    """read_csv with alias_generator should accept source= kwarg and non-seekable streams."""
+
+    class Aliased(pt.Model):
+        model_config = ConfigDict(alias_generator=str.upper)
+        A: int
+        B: int
+
+    kwarg_df = Aliased.DataFrame.read_csv(source=StringIO("a,b\n1,2"))
+    assert kwarg_df.to_dicts() == [{"A": 1, "B": 2}]
+
+    class NonSeekableBytes(io.RawIOBase):
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, b: bytearray) -> int:  # type: ignore[override]
+            chunk = self._buf.read(len(b))
+            b[: len(chunk)] = chunk
+            return len(chunk)
+
+    stream_df = Aliased.DataFrame.read_csv(NonSeekableBytes(b"a,b\n1,2\n3,4"))
+    assert stream_df.to_dicts() == [{"A": 1, "B": 2}, {"A": 3, "B": 4}]
+
+    stream_kwarg_df = Aliased.DataFrame.read_csv(source=NonSeekableBytes(b"a,b\n5,6"))
+    assert stream_kwarg_df.to_dicts() == [{"A": 5, "B": 6}]

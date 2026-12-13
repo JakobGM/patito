@@ -441,7 +441,12 @@ def _find_enum_errors(
     if column_name in schema.nullable_columns:
         permissible_values.add(None)
     if isinstance(df[column_name].dtype, pl.List):
-        actual_values = set(df[column_name].explode(**_SERIES_EXPLODE_KWARGS).unique())
+        col_series = df[column_name]
+        actual_values = set(
+            col_series.filter(col_series.is_null() | (col_series.list.len() > 0))
+            .explode(**_SERIES_EXPLODE_KWARGS)
+            .unique()
+        )
     else:
         actual_values = set(df[column_name].unique())
     impermissible_values = actual_values - permissible_values

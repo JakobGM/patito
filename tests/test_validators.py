@@ -544,6 +544,11 @@ def test_literal_enum_validation() -> None:
     valid_df = pl.DataFrame({"column": [["a", "b"], ["b", "c"], ["a", "c"]]})
     validate(dataframe=valid_df, schema=ListEnumModel)
 
+    empty_list_df = pl.DataFrame(
+        {"column": [["a"], []]}, schema={"column": pl.List(pl.String)}
+    )
+    validate(dataframe=empty_list_df, schema=ListEnumModel)
+
     invalid_df = pl.DataFrame({"column": [["a", "b"], ["b", "c"], ["a", "d"]]})
     with pytest.raises(DataFrameValidationError) as e_info:
         validate(dataframe=invalid_df, schema=ListEnumModel)
@@ -579,6 +584,11 @@ def test_optional_literal_enum_validation() -> None:
 
     valid_df = pl.DataFrame({"column": [["a", "b"], ["b", "c"], ["a", "c"]]})
     validate(dataframe=valid_df, schema=ListEnumModel)
+
+    empty_list_df = pl.DataFrame(
+        {"column": [["a"], []]}, schema={"column": pl.List(pl.String)}
+    )
+    validate(dataframe=empty_list_df, schema=ListEnumModel)
 
     invalid_df = pl.DataFrame({"column": [["a", "b"], ["b", "c"], ["a", "d"]]})
     with pytest.raises(DataFrameValidationError) as e_info:

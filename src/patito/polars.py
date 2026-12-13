@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import (
     TYPE_CHECKING,
@@ -34,6 +35,41 @@ def _contains_struct(dtype: Any) -> bool:
     if isinstance(dtype, pl.List):
         return _contains_struct(dtype.inner)
     return False
+
+
+def _cast_struct_expr(
+    expr: pl.Expr, current: pl.DataType, target: pl.DataType
+) -> pl.Expr:
+    """Align struct fields by name while keeping strict leaf value casts."""
+    if isinstance(target, pl.Struct) and isinstance(current, pl.Struct):
+        current_fields = {f.name: f.dtype for f in current.fields}
+        field_exprs = [
+            (
+                _cast_struct_expr(
+                    expr.struct.field(field.name),
+                    current_fields[field.name],
+                    field.dtype,
+                ).alias(field.name)
+                if field.name in current_fields
+                else pl.lit(None, dtype=field.dtype).alias(field.name)
+            )
+            for field in target.fields
+        ]
+        return (
+            pl.when(expr.is_null())
+            .then(pl.lit(None, dtype=target))
+            .otherwise(pl.struct(field_exprs))
+        )
+    if (
+        isinstance(target, pl.List)
+        and isinstance(current, pl.List)
+        and current.inner is not None
+        and target.inner is not None
+    ):
+        return expr.list.eval(
+            _cast_struct_expr(pl.element(), current.inner, target.inner)
+        )
+    return expr.cast(target, strict=True)
 
 
 DF = TypeVar("DF", bound="DataFrame")
@@ -358,8 +394,14 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
                 exprs.append(pl.col(column))
             else:
                 target_dtype = default_dtypes[column]
-                cast_strict = strict if _contains_struct(target_dtype) else True
-                exprs.append(pl.col(column).cast(target_dtype, strict=cast_strict))
+                if not strict and _contains_struct(target_dtype):
+                    exprs.append(
+                        _cast_struct_expr(
+                            pl.col(column), current_dtype, target_dtype
+                        ).alias(column)
+                    )
+                else:
+                    exprs.append(pl.col(column).cast(target_dtype, strict=True))
         return self.with_columns(exprs)
 
     @classmethod
@@ -975,9 +1017,13 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
         )
         if rename_headerless and isinstance(kwargs["schema_overrides"], Mapping):
             col_start = 0 if _POLARS_MAJOR_VERSION >= 2 else 1
+            col_positions = {
+                name: f"column_{i + col_start}"
+                for i, name in enumerate(cls.model.columns)
+            }
             kwargs["schema_overrides"] = {
-                f"column_{i + col_start}": dtype
-                for i, dtype in enumerate(kwargs["schema_overrides"].values())
+                col_positions.get(col, col): dtype
+                for col, dtype in kwargs["schema_overrides"].items()
             }
 
         alias_gen = cls.model.model_config.get("alias_generator")
@@ -999,6 +1045,7 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
                 for k, v in kwargs.items()
                 if k
                 not in {
+                    "source",
                     "schema_overrides",
                     "schema",
                     "dtypes",
@@ -1007,10 +1054,24 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
                     "new_columns",
                 }
             }
-            if hasattr(source, "tell") and hasattr(source, "seek"):
-                pos = source.tell()
-                raw_cols = pl.read_csv(source, n_rows=0, **header_kwargs).columns
-                source.seek(pos)
+            if hasattr(source, "read"):
+                if callable(getattr(source, "seekable", None)) and source.seekable():
+                    pos = source.tell()
+                    raw_cols = pl.read_csv(source, n_rows=0, **header_kwargs).columns
+                    source.seek(pos)
+                else:
+                    data = source.read()
+                    buf: io.BytesIO | io.StringIO = (
+                        io.BytesIO(data)
+                        if isinstance(data, (bytes, bytearray))
+                        else io.StringIO(data)
+                    )
+                    raw_cols = pl.read_csv(buf, n_rows=0, **header_kwargs).columns
+                    buf.seek(0)
+                    if args:
+                        args = (buf, *args[1:])
+                    else:
+                        kwargs["source"] = buf
             else:
                 raw_cols = pl.read_csv(source, n_rows=0, **header_kwargs).columns
 
