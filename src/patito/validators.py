@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Sequence
 from typing import (
     TYPE_CHECKING,
@@ -52,6 +53,17 @@ VALID_POLARS_TYPES = {
         pl.UInt64,
     },
 }
+
+_LF_EXPLODE_KWARGS: dict[str, Any] = (
+    {"empty_as_null": False}
+    if "empty_as_null" in inspect.signature(pl.LazyFrame.explode).parameters
+    else {}
+)
+_SERIES_EXPLODE_KWARGS: dict[str, Any] = (
+    {"empty_as_null": False}
+    if "empty_as_null" in inspect.signature(pl.Series.explode).parameters
+    else {}
+)
 
 
 def _transform_df(dataframe: pl.DataFrame, schema: type[Model]) -> pl.DataFrame:
@@ -178,7 +190,7 @@ def _find_errors(  # noqa: C901
             # Remove empty lists
             .filter(pl.col(column).list.len() > 0)
             # Convert lists of N items to N individual rows
-            .explode(column)
+            .explode(column, **_LF_EXPLODE_KWARGS)
             # Calculate how many nulls are present in lists
             .filter(pl.col(column).is_null())
             .collect()
@@ -302,7 +314,7 @@ def _find_errors(  # noqa: C901
             dataframe_tmp = (
                 dataframe_tmp.select(column_name)
                 .filter(pl.col(column_name).list.len() > 0)
-                .explode(column_name)
+                .explode(column_name, **_LF_EXPLODE_KWARGS)
                 .unnest(column_name)
             )
 
@@ -310,7 +322,9 @@ def _find_errors(  # noqa: C901
             if is_optional(nested_schema):
                 nested_schema = unwrap_optional(nested_schema)
 
-                dataframe_tmp = dataframe_tmp.filter(pl.all().is_not_null())
+                dataframe_tmp = dataframe_tmp.filter(
+                    ~pl.all_horizontal(pl.all().is_null())
+                )
                 if dataframe_tmp.is_empty():
                     continue
 
@@ -427,7 +441,7 @@ def _find_enum_errors(
     if column_name in schema.nullable_columns:
         permissible_values.add(None)
     if isinstance(df[column_name].dtype, pl.List):
-        actual_values = set(df[column_name].explode().unique())
+        actual_values = set(df[column_name].explode(**_SERIES_EXPLODE_KWARGS).unique())
     else:
         actual_values = set(df[column_name].unique())
     impermissible_values = actual_values - permissible_values

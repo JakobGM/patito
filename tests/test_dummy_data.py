@@ -1,5 +1,6 @@
 """Test of functionality related to the generation of dummy data."""
 
+import enum
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Literal, Optional
@@ -185,3 +186,37 @@ def test_nested_models() -> None:
 
     example_model = ParentModel.example()
     ParentModel.examples()
+
+
+def test_list_enum_examples() -> None:
+    """Ensure examples() works with list of Enum."""
+
+    class Provenance(str, enum.Enum):
+        A = "A"
+        B = "B"
+        C = "C"
+
+    class Schema(pt.Model):
+        a: int
+        databases: list[Provenance]
+
+    df = Schema.examples({"a": [0, 1]})
+    assert df.row(0) == (0, ["A"])
+    Schema.validate(df)
+
+
+def test_examples_all_unique_and_empty_models() -> None:
+    """Ensure examples() works for models with only unique fields or no fields."""
+
+    class AllUnique(pt.Model):
+        id: int = pt.Field(unique=True)
+
+    unique_df = AllUnique.examples()
+    assert unique_df.height == 1
+    AllUnique.validate(unique_df)
+
+    class EmptyModel(pt.Model):
+        pass
+
+    empty_df = EmptyModel.examples()
+    assert empty_df.shape == (0, 0)

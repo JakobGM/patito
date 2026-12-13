@@ -228,7 +228,7 @@ def test_superfluous_column_validation() -> None:
         column_1: int
 
     # We raise an error because we have added column_2
-    test_df = pl.DataFrame().with_columns(
+    test_df = pl.select(
         [
             pl.lit(1).alias("column_1"),
             pl.lit(2).alias("column_2"),
@@ -287,7 +287,7 @@ def test_validate_non_nullable_columns() -> None:
         column_2: Optional[int] = None
 
     # We insert nulls into a non-optional column, causing an exception
-    wrong_nulls_df = pl.DataFrame().with_columns(
+    wrong_nulls_df = pl.select(
         [
             pl.lit(None).cast(pl.Int64).alias("column_1"),
             pl.lit(None).cast(pl.Int64).alias("column_2"),
@@ -345,7 +345,7 @@ def test_validate_dtype_checks() -> None:
         bool_column: bool
 
     # And validate it againt a valid dataframe
-    valid_df = pl.DataFrame().with_columns(
+    valid_df = pl.select(
         [
             pl.lit(1, dtype=pl.Int16).alias("int_column"),
             pl.lit("a", dtype=pl.String).alias("string_column"),
@@ -430,15 +430,9 @@ def test_datetime_validation() -> None:
     schema spec, so this needs to be specifically tested for since the implementation
     needs to check the "format" property on the field schema.
     """
-    string_df = pl.DataFrame().with_columns(
-        pl.lit("string", dtype=pl.String).alias("c")
-    )
-    date_df = pl.DataFrame().with_columns(
-        pl.lit(date.today(), dtype=pl.Date).alias("c")
-    )
-    datetime_df = pl.DataFrame().with_columns(
-        pl.lit(datetime.now(), dtype=pl.Datetime).alias("c")
-    )
+    string_df = pl.select(pl.lit("string", dtype=pl.String).alias("c"))
+    date_df = pl.select(pl.lit(date.today(), dtype=pl.Date).alias("c"))
+    datetime_df = pl.select(pl.lit(datetime.now(), dtype=pl.Datetime).alias("c"))
 
     class StringModel(pt.Model):
         c: str
@@ -1053,6 +1047,26 @@ def test_optional_nested_list() -> None:
     df = Outer.DataFrame(bad_df).cast().derive()
     with pytest.raises(DataFrameValidationError):
         df.validate()
+
+
+def test_list_optional_multi_field_struct_validation() -> None:
+    """Validate list[Optional[MultiFieldStruct]] when structs have multiple fields."""
+
+    class Inner(pt.Model):
+        a: int
+        b: Optional[str] = None
+
+    class Outer(pt.Model):
+        items: list[Optional[Inner]]
+
+    valid_df = pl.DataFrame(
+        {"items": [[{"a": 1, "b": "x"}, None], [{"a": 2, "b": None}]]}
+    )
+    Outer.validate(valid_df)
+
+    invalid_df = pl.DataFrame({"items": [[{"a": None, "b": "x"}, None]]})
+    with pytest.raises(DataFrameValidationError):
+        Outer.validate(invalid_df)
 
 
 def test_nested_field_attrs() -> None:

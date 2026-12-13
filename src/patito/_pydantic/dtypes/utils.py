@@ -179,8 +179,8 @@ def _pyd_string_format_to_valid_dtypes(
     elif string_format.value == "date-time":
         return (
             DATETIME_DTYPES
-            if isinstance(DATE_DTYPES, DataTypeGroup)
-            else DataTypeGroup(DATE_DTYPES)
+            if isinstance(DATETIME_DTYPES, DataTypeGroup)
+            else DataTypeGroup(DATETIME_DTYPES)
         )
     elif string_format.value == "duration":
         return (

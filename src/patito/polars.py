@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -14,7 +14,7 @@ from typing import (
 
 import polars as pl
 from polars._typing import IntoExpr
-from pydantic import AliasChoices, AliasPath, create_model
+from pydantic import AliasChoices, AliasGenerator, AliasPath, create_model
 
 from patito._pydantic.column_info import ColumnInfo
 from patito.exceptions import MultipleRowsReturned, RowDoesNotExist
@@ -23,6 +23,18 @@ if TYPE_CHECKING:
     import numpy as np
 
     from patito.pydantic import Model
+
+_POLARS_MAJOR_VERSION = int(pl.__version__.split(".")[0])
+
+
+def _contains_struct(dtype: Any) -> bool:
+    """Return True if dtype is a Struct or a List containing a Struct."""
+    if isinstance(dtype, pl.Struct):
+        return True
+    if isinstance(dtype, pl.List):
+        return _contains_struct(dtype.inner)
+    return False
+
 
 DF = TypeVar("DF", bound="DataFrame")
 LDF = TypeVar("LDF", bound="LazyFrame")
@@ -112,6 +124,12 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
         """
         return model.LazyFrame._from_pyldf(self._ldf)  # type: ignore
 
+    def _wrap_collected(self, df: pl.DataFrame) -> DataFrame[ModelType]:
+        """Wrap a collected Polars DataFrame in the associated DataFrame subclass."""
+        if getattr(self, "model", False):
+            return self.model.DataFrame._from_pydf(df._df)
+        return cast(DataFrame[ModelType], DataFrame._from_pydf(df._df))
+
     def collect(
         self,
         *args,
@@ -124,10 +142,16 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
         """
         background = kwargs.pop("background", False)
         df: pl.DataFrame = super().collect(*args, background=background, **kwargs)
-        df = DataFrame(df)
-        if getattr(self, "model", False):
-            df = df.set_model(self.model)
-        return df
+        return self._wrap_collected(df)
+
+    def _collect_eager(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> DataFrame[ModelType]:  # pragma: no cover
+        """Collect an internal eager operation while preserving the DataFrame subclass."""
+        df: pl.DataFrame = super()._collect_eager(*args, **kwargs)  # type: ignore[misc]
+        return self._wrap_collected(df)
 
     def derive(self: LDF, columns: list[str] | None = None) -> LDF:
         """Populate columns which have ``pt.Field(derived_from=...)`` definitions.
@@ -170,7 +194,7 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
         """
         derived_columns = []
         props = self.model._schema_properties()
-        original_columns = set(self.collect_schema())
+        original_columns = self.collect_schema().names()
         to_derive = self.model.derived_columns if columns is None else columns
         for column_name in to_derive:
             if column_name not in derived_columns:
@@ -178,11 +202,14 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
                     self, column_name, self.model.column_infos
                 )
                 derived_columns.extend(_derived_columns)
+        available_columns = set(original_columns).union(to_derive)
         out_cols = [
-            x for x in props if x in original_columns.union(to_derive)
+            x for x in props if x in available_columns
         ]  # ensure that model columns are first and in the correct order
         out_cols += [
-            x for x in original_columns.union(to_derive) if x not in out_cols
+            x
+            for x in dict.fromkeys([*original_columns, *to_derive])
+            if x not in out_cols
         ]  # collect columns originally in data frame that are not in the model and append to end of df
         return self.select(out_cols)
 
@@ -330,7 +357,9 @@ class LazyFrame(pl.LazyFrame, Generic[ModelType]):
             elif not strict and current_dtype in valid_dtypes[column]:
                 exprs.append(pl.col(column))
             else:
-                exprs.append(pl.col(column).cast(default_dtypes[column]))
+                target_dtype = default_dtypes[column]
+                cast_strict = strict if _contains_struct(target_dtype) else True
+                exprs.append(pl.col(column).cast(target_dtype, strict=cast_strict))
         return self.with_columns(exprs)
 
     @classmethod
@@ -819,7 +848,7 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
             >>> df = pt.DataFrame({"product_id": [1, 2], "price": [10., 20.]})
             >>> df = df.set_model(Product)
             >>> for product in df.iter_models():
-            ...     print(product)
+            ...     print(repr(product))
             ...
             Product(product_id=1, price=10.0)
             Product(product_id=2, price=20.0)
@@ -941,22 +970,66 @@ class DataFrame(pl.DataFrame, Generic[ModelType]):
         """
         kwargs.setdefault("schema_overrides", cls.model.dtypes)
         has_header = kwargs.get("has_header", True)
-        if not has_header and "columns" not in kwargs:
-            kwargs.setdefault("new_columns", cls.model.columns)
-        alias_gen = cls.model.model_config.get("alias_generator")
-        if alias_gen:
-            alias_func = alias_gen.validation_alias or alias_gen.alias
-        if has_header and alias_gen and alias_func:
-            fields_to_cols = {
-                field_name: alias_func(field_name)
-                for field_name in cls.model.model_fields
-            }
+        rename_headerless = (
+            not has_header and "columns" not in kwargs and "new_columns" not in kwargs
+        )
+        if rename_headerless and isinstance(kwargs["schema_overrides"], Mapping):
+            col_start = 0 if _POLARS_MAJOR_VERSION >= 2 else 1
             kwargs["schema_overrides"] = {
-                fields_to_cols.get(field, field): dtype
-                for field, dtype in kwargs["schema_overrides"].items()
+                f"column_{i + col_start}": dtype
+                for i, dtype in enumerate(kwargs["schema_overrides"].values())
             }
-            # TODO: other forms of alias setting like in Field
-        df = cls.model.DataFrame._from_pydf(pl.read_csv(*args, **kwargs)._df)
+
+        alias_gen = cls.model.model_config.get("alias_generator")
+        alias_func = None
+        if alias_gen is not None:
+            if isinstance(alias_gen, AliasGenerator):
+                alias_func = alias_gen.validation_alias or alias_gen.alias
+            else:
+                alias_func = alias_gen
+
+        if (
+            has_header
+            and alias_func is not None
+            and isinstance(kwargs["schema_overrides"], Mapping)
+        ):
+            source = args[0] if args else kwargs.get("source")
+            header_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k
+                not in {
+                    "schema_overrides",
+                    "schema",
+                    "dtypes",
+                    "n_rows",
+                    "columns",
+                    "new_columns",
+                }
+            }
+            if hasattr(source, "tell") and hasattr(source, "seek"):
+                pos = source.tell()
+                raw_cols = pl.read_csv(source, n_rows=0, **header_kwargs).columns
+                source.seek(pos)
+            else:
+                raw_cols = pl.read_csv(source, n_rows=0, **header_kwargs).columns
+
+            overrides = kwargs["schema_overrides"]
+            mapped_overrides = {}
+            for raw_col in raw_cols:
+                if raw_col in overrides:
+                    mapped_overrides[raw_col] = overrides[raw_col]
+                elif (aliased := alias_func(raw_col)) in overrides:
+                    mapped_overrides[raw_col] = overrides[aliased]
+            kwargs["schema_overrides"] = mapped_overrides
+
+        raw_df = pl.read_csv(*args, **kwargs)
+        if rename_headerless:
+            raw_df = raw_df.rename(dict(zip(raw_df.columns, cls.model.columns)))
+        elif has_header and alias_func is not None:
+            raw_df = raw_df.rename({col: alias_func(col) for col in raw_df.columns})
+
+        df = cls.model.DataFrame._from_pydf(raw_df._df)
         return df.derive()
 
     # --- Type annotation overrides ---
