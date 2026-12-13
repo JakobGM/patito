@@ -1,5 +1,6 @@
 """Tests related to polars functionality."""
 
+import io
 import re
 from datetime import date, datetime
 from io import StringIO
@@ -17,6 +18,8 @@ from pydantic import (
 
 import patito as pt
 from tests.examples import SmallModel
+
+_POLARS_V2 = int(pl.__version__.split(".")[0]) >= 2
 
 
 def test_dataframe_get_method() -> None:
@@ -179,18 +182,20 @@ def test_dataframe_model_dtype_casting() -> None:
         implicit_date: date
         implicit_datetime: datetime
 
-    original_df = DTypeModel.DataFrame().with_columns(
-        [
-            # UInt32 is compatible with the "int" annotation, and since no explicit
-            # dtype is specified, it will not be casted to the default pl.Int64
-            pl.lit(1).cast(pl.UInt32).alias("implicit_int"),
-            # The integer will be casted to datetime 1970-01-01 00:00:00
-            pl.lit(0).cast(pl.Int64).alias("implicit_date"),
-            # The integer will be casted to date 1970-01-01
-            pl.lit(0).cast(pl.Int64).alias("implicit_datetime"),
-            # Columns not specified in the model should be left as-is
-            pl.lit(True),
-        ]
+    original_df = DTypeModel.DataFrame(
+        pl.select(
+            [
+                # UInt32 is compatible with the "int" annotation, and since no explicit
+                # dtype is specified, it will not be casted to the default pl.Int64
+                pl.lit(1).cast(pl.UInt32).alias("implicit_int"),
+                # The integer will be casted to datetime 1970-01-01 00:00:00
+                pl.lit(0).cast(pl.Int64).alias("implicit_date"),
+                # The integer will be casted to date 1970-01-01
+                pl.lit(0).cast(pl.Int64).alias("implicit_datetime"),
+                # Columns not specified in the model should be left as-is
+                pl.lit(True),
+            ]
+        )
     )
     casted_df = original_df.cast()
     assert casted_df.dtypes == [
@@ -225,7 +230,10 @@ def test_correct_columns_and_dtype_on_read_regular_inferred(tmp_path):
     csv_path.write_text("1,2")
 
     regular_df = pl.read_csv(csv_path, has_header=False)
-    assert regular_df.columns == ["column_1", "column_2"]
+    expected_columns = (
+        ["column_0", "column_1"] if _POLARS_V2 else ["column_1", "column_2"]
+    )
+    assert regular_df.columns == expected_columns
     assert regular_df.dtypes == [pl.Int64, pl.Int64]
 
 
@@ -311,7 +319,8 @@ def test_correct_columns_and_dtype_on_read_third_float_col(tmp_path):
     csv_path = tmp_path / "foo.csv"
     csv_path.write_text("1,2,3.1")
     unspecified_column_df = Foo.DataFrame.read_csv(csv_path, has_header=False)
-    assert unspecified_column_df.columns == ["a", "b", "column_3"]
+    expected_third = "column_2" if _POLARS_V2 else "column_3"
+    assert unspecified_column_df.columns == ["a", "b", expected_third]
     assert unspecified_column_df.dtypes == [pl.String, pl.Int64, pl.Float64]
 
 
@@ -639,3 +648,140 @@ def test_iter_models_to_list() -> None:
     assert models[1].a == 2
     for model in models:
         assert isinstance(model, Model)
+
+
+def test_preservation_of_model_eager_methods() -> None:
+    """Eager Polars methods should preserve the Model.DataFrame subclass."""
+
+    class Product(pt.Model):
+        name: str
+        price: Optional[int] = None
+
+    df = Product.DataFrame({"name": ["b", "a"], "price": [None, 10]})
+    assert isinstance(df.filter(pl.col("price").is_null()), Product.DataFrame)
+    assert isinstance(df.select("name"), Product.DataFrame)
+    assert isinstance(df.with_columns(pl.col("name")), Product.DataFrame)
+    assert isinstance(df.sort("name"), Product.DataFrame)
+
+
+def test_derive_preserves_extra_column_order() -> None:
+    """Non-model columns should keep their input order after derive()."""
+
+    class DerivedModel(pt.Model):
+        a: int
+        b: int = pt.Field(derived_from=2 * pl.col("a"))
+
+    df = DerivedModel.DataFrame({"x1": [1], "a": [1], "x2": [1], "x3": [1]})
+    derived = df.derive()
+    assert derived.columns == ["a", "b", "x1", "x2", "x3"]
+    assert derived["b"].to_list() == [2]
+
+
+def test_read_csv_alias_generator_callable(tmp_path) -> None:
+    """Plain callable alias_generator and mixed aliased/unaliased/extra columns should work."""
+    csv_path = tmp_path / "mixed.csv"
+    csv_path.write_text("A,b,extra\n1,2,3")
+
+    class CallableAliasModel(pt.Model):
+        model_config = ConfigDict(alias_generator=str.upper)
+
+        A: str
+        B: int
+
+    df = CallableAliasModel.DataFrame.read_csv(csv_path)
+    assert df.columns == ["A", "B", "EXTRA"]
+    assert df.dtypes == [pl.String, pl.Int64, pl.Int64]
+
+
+def test_object_dtype_column() -> None:
+    """Model.DataFrame should support pl.Object columns without Arrow FFI panics."""
+
+    class ObjModel(pt.Model):
+        a: int
+
+    df = pl.DataFrame({"a": [0]})
+    with_obj = ObjModel.DataFrame(df).with_columns(
+        pl.Series("obj", [object()], dtype=pl.Object)
+    )
+    assert isinstance(with_obj, ObjModel.DataFrame)
+    assert with_obj.schema["obj"] == pl.Object
+
+
+def test_cast_struct_strict() -> None:
+    """cast(strict=False) should allow missing struct fields while strict=True rejects them."""
+
+    class Inner(pt.Model):
+        x: int
+        y: Optional[str] = None
+
+    class Outer(pt.Model):
+        item: Inner
+
+    df = Outer.DataFrame({"item": [{"x": 1}]})
+    casted = df.cast(strict=False)
+    assert casted.schema["item"] == pl.Struct({"x": pl.Int64, "y": pl.String})
+    Outer.validate(casted)
+
+    if _POLARS_V2:
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            df.cast(strict=True)
+    else:
+        strict_casted = df.cast(strict=True)
+        assert strict_casted.schema["item"] == pl.Struct(
+            {"x": pl.Int64, "y": pl.String}
+        )
+
+    # Outer null struct should stay null, not become {"x": None, "y": None}
+    null_df = Outer.DataFrame({"item": [{"x": 1}, None]})
+    casted_null = null_df.cast(strict=False)
+    assert casted_null.to_dicts() == [{"item": {"x": 1, "y": None}}, {"item": None}]
+
+    # Invalid inner leaf values must still raise under cast(strict=False)
+    bad_val_df = Outer.DataFrame({"item": [{"x": "not-an-int"}]})
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        bad_val_df.cast(strict=False)
+
+
+def test_read_csv_headerless_partial_schema_overrides() -> None:
+    """Partial schema_overrides dicts on headerless CSVs should target the named column."""
+
+    class Foo(pt.Model):
+        a: str
+        b: float
+
+    df = Foo.DataFrame.read_csv(
+        StringIO("1,2"),
+        has_header=False,
+        schema_overrides={"b": pl.Float64},
+    )
+    assert df.schema == {"a": pl.Int64, "b": pl.Float64}
+
+
+def test_read_csv_alias_generator_source_kwarg_and_non_seekable_stream() -> None:
+    """read_csv with alias_generator should accept source= kwarg and non-seekable streams."""
+
+    class Aliased(pt.Model):
+        model_config = ConfigDict(alias_generator=str.upper)
+        A: int
+        B: int
+
+    kwarg_df = Aliased.DataFrame.read_csv(source=StringIO("a,b\n1,2"))
+    assert kwarg_df.to_dicts() == [{"A": 1, "B": 2}]
+
+    class NonSeekableBytes(io.RawIOBase):
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, b: bytearray) -> int:  # type: ignore[override]
+            chunk = self._buf.read(len(b))
+            b[: len(chunk)] = chunk
+            return len(chunk)
+
+    stream_df = Aliased.DataFrame.read_csv(NonSeekableBytes(b"a,b\n1,2\n3,4"))
+    assert stream_df.to_dicts() == [{"A": 1, "B": 2}, {"A": 3, "B": 4}]
+
+    stream_kwarg_df = Aliased.DataFrame.read_csv(source=NonSeekableBytes(b"a,b\n5,6"))
+    assert stream_kwarg_df.to_dicts() == [{"A": 5, "B": 6}]

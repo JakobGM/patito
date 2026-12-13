@@ -51,6 +51,7 @@ except ImportError:
 if TYPE_CHECKING:
     import patito.polars
 
+
 # The generic type of a single row in given Relation.
 # Should be a typed subclass of Model.
 ModelType = TypeVar("ModelType", bound="Model")
@@ -866,9 +867,10 @@ class Model(BaseModel, metaclass=ModelMetaclass):
                         pl.first().cum_count().cast(dtype).alias(column_name)
                     )
                 else:
-                    example_value = cls.example_value(field=column_name)
                     series.append(
-                        pl.Series(column_name, values=[example_value], dtype=dtype)
+                        pl.lit(cls.example_value(field=column_name), dtype=dtype).alias(
+                            column_name
+                        )
                     )
                 continue
 
@@ -881,7 +883,21 @@ class Model(BaseModel, metaclass=ModelMetaclass):
             else:
                 series.append(pl.lit(value, dtype=dtype).alias(column_name))
 
-        return cls.DataFrame().with_columns(series).with_columns(unique_series)
+        if series:
+            df = pl.select(series)
+            if unique_series:
+                df = df.with_columns(unique_series)
+        elif unique_series:
+            df = pl.select(
+                [
+                    pl.lit(1).cast(dtype).alias(column_name)
+                    for column_name, dtype in cls.dtypes.items()
+                    if column_name in cls.unique_columns
+                ]
+            )
+        else:
+            df = pl.DataFrame()
+        return cls.DataFrame._from_pydf(df._df)
 
     @classmethod
     def join(
